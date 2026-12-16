@@ -12,6 +12,9 @@ env:
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: 构建并发布修复版 core64-cn-docker ISO
@@ -20,7 +23,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
 
       - name: Space cleanup & deps
         env:
@@ -66,7 +69,7 @@ jobs:
           cp -a ./slitaz5.0-rolling-core64-cn-docker.iso slitaz-fixed-artifact/slitaz5.0-core64-cn-docker-fixed.iso
 
       - name: upload to artifact
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: slitaz-fixed-core64d
@@ -79,7 +82,7 @@ jobs:
           echo "release_tag=fixed-$(date +%Y.%m.%d-%H%M)" >> $GITHUB_OUTPUT
 
       - name: Upload release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         if: ${{ steps.tag.outputs.release_tag != '' && !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
