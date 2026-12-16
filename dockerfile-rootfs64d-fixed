@@ -1,0 +1,19 @@
+FROM slitazcn/slitaz-5.0-base
+# 修复版：在官方 gen-slitaz64d.sh 把 teasiu 包装进 rootfs 之后，
+# 用 patches/ 下的修复脚本覆盖旧版 harddiskinstall.sh。
+# 这样不依赖修改二进制 teasiu-5.0.tazpkg，也不受 workflow 重新下载覆盖影响。
+COPY ./iso-old64/boot/rootfs.gz ./packages/* ./
+COPY ./patches /patches
+RUN mkdir -p /tmp/rootfs && \
+	ls -l && \
+	mv rootfs.gz /tmp/rootfs && \
+	cd /tmp/rootfs && \
+	(zcat rootfs.gz 2>/dev/null || lzma d rootfs.gz -so) | cpio -id && \
+	rm rootfs.gz && \
+	cd / && \
+	sh /gen-slitaz64d.sh && \
+	cp -f /patches/usr/bin/harddiskinstall.sh /tmp/rootfs/usr/bin/harddiskinstall.sh && \
+	chmod 755 /tmp/rootfs/usr/bin/harddiskinstall.sh && \
+	cd /tmp/rootfs && \
+	ls -l && \
+	find . -print | cpio -o -H newc | lzma e -si -so > ../rootfs-new.gz
