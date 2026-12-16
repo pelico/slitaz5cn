@@ -38,10 +38,26 @@ jobs:
 
       - name: Download rolling iso64 and unzip
         run: |
-          wget http://mirror.slitaz.org/iso/rolling/slitaz-rolling-core64.iso
+          wget --tries=3 http://mirror.slitaz.org/iso/rolling/slitaz-rolling-core64.iso
           mkdir iso-old64
           7z x slitaz-rolling-core64.iso -y -r -o./iso-old64
-          wget -O ./packages/teasiu-5.0.tazpkg https://slitaz.cn/dl/teasiu-5.0.tazpkg
+          # slitaz.cn 从 GitHub runner 经常超时：下载失败时降级用仓库内已有 teasiu 包
+          # （packages/teasiu-5.0.tazpkg 由每日 cron workflow 同步；修复脚本由 patches/ 注入，包版本不影响修复逻辑）
+          if timeout 240 wget -q -T 60 -t 2 -O ./packages/teasiu-dl.tazpkg https://slitaz.cn/dl/teasiu-5.0.tazpkg && [ -s ./packages/teasiu-dl.tazpkg ]; then
+            mv -f ./packages/teasiu-dl.tazpkg ./packages/teasiu-5.0.tazpkg
+            echo "teasiu-5.0.tazpkg: updated from slitaz.cn"
+          else
+            echo "::warning::slitaz.cn unreachable - using repo version of packages/teasiu-5.0.tazpkg"
+            rm -f ./packages/teasiu-dl.tazpkg
+          fi
+          # updatetime.txt 同源：失败则本地生成（gen-slitaz64d.sh 需要 cp -a updatetime.txt $ROOTFS/etc）
+          if timeout 120 wget -q -T 60 -t 2 -O ./packages/updatetime.txt https://slitaz.cn/dl/rolling/slitaz-rolling-core64-chinese-updatetime.txt && [ -s ./packages/updatetime.txt ]; then
+            echo "updatetime.txt: downloaded from slitaz.cn"
+          else
+            date "+%Y-%m-%d %H:%M:%S" > ./packages/updatetime.txt
+            echo "::warning::slitaz.cn unreachable - generated updatetime.txt locally"
+          fi
+          ls -l ./packages/
 
       - name: Extract EFI resources from ISO into patches
         run: |
