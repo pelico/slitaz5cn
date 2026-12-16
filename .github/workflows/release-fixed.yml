@@ -40,6 +40,14 @@ jobs:
           7z x slitaz-rolling-core64.iso -y -r -o./iso-old64
           wget -O ./packages/teasiu-5.0.tazpkg https://slitaz.cn/dl/teasiu-5.0.tazpkg
 
+      - name: Extract EFI resources from ISO into patches
+        run: |
+          mkdir -p patches/usr/share/boot/grub2-efi/winly
+          cp -f ./iso-old64/efi/boot/bootx64.efi patches/usr/share/boot/grub2-efi/bootx64.efi
+          # 字体来自 ISO 里的 winly 目录（若有），否则跳过；BIOS 路径不依赖字体
+          find ./iso-old64 -iname '*.pf2' -exec cp -f {} patches/usr/share/boot/grub2-efi/winly/ \; 2>/dev/null || true
+          ls -l patches/usr/share/boot/grub2-efi/
+
       - name: docker build fixed rootfs64d
         run: |
           docker build -t newrootfs64d -f ./dockerfile-rootfs64d-fixed .
