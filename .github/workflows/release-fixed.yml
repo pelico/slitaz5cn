@@ -104,6 +104,17 @@ jobs:
           echo "certs: $(ls patches/ca/certs | wc -l) files, mozilla: $(ls patches/ca/mozilla | wc -l) crt"
           head -2 patches/ca/certs/ca-certificates.crt
 
+      - name: Download zh font + locale packages (final mirror, no redirect)
+        run: |
+          # mirror1.slitaz.org 会 301 到 mirror.slitaz.org，tazpkg 不跟随重定向 → 中文包全部下载失败
+          # 这里直接从最终镜像源下载 wqy 字体包 + locale-zh_CN 包进 packages/，
+          # 由 Dockerfile 在容器内离线安装（gen 网络失败也有兜底）
+          timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/wqy-microhei-0.2.0-beta.tazpkg -O packages/wqy-microhei.tazpkg || echo "::warning::wqy download failed"
+          timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/locale-zh_CN-261127.tazpkg -O packages/locale-zh_CN.tazpkg || echo "::warning::locale download failed"
+          echo "7247371d396f0cbecc9ff4dff3b14803  packages/wqy-microhei.tazpkg" | md5sum -c || echo "::warning::wqy md5 mismatch"
+          echo "0219a42785916983090533f2bfe04972  packages/locale-zh_CN.tazpkg" | md5sum -c || echo "::warning::locale md5 mismatch"
+          ls -l packages/
+
       - name: docker build fixed rootfs64d
         run: |
           docker build -t newrootfs64d -f ./dockerfile-rootfs64d-fixed .
