@@ -1,30 +1,67 @@
 FROM slitazcn/slitaz-5.0-base
-# 修复版：在官方 gen-slitaz64d.sh 把 teasiu 包装进 rootfs 之后，
-# 用 patches/ 下的修复脚本覆盖旧版 harddiskinstall.sh。
-# 这样不依赖修改二进制 teasiu-5.0.tazpkg，也不受 workflow 重新下载覆盖影响。
-# EFI 资源由 workflow 在构建前从 ISO 的 efi/boot/ 提取到 patches/usr/share/boot/grub2-efi/。
-# Docker 升级：docker20bin/ 由 workflow 从官方静态包解出，docker20-upgrade.sh 注入替换。
-# CA 证书：rootfs 完全没有 /etc/ssl，ca-certs-inject.sh 从 /ca_tmp 注入完整证书集。
+# 修复版构建（v2：多 RUN 隔离 + 硬校验）
+# 教训：单条 RUN 里 "A && B && ... || true && C" 的 || true 会把前面所有失败洗白，
+# 导致 gen/注入失败后 repack 照样执行、构建报 success 但产物没有注入。
+# 现在每个阶段独立 RUN：失败可见、互不掩盖；repack 前做硬校验。
 COPY ./iso-old64/boot/rootfs.gz ./packages/* ./
 COPY ./patches /patches
 COPY ./docker20bin /docker20bin
 COPY ./patches/ca /ca_tmp
+
+# ---- 1. 解开 rolling rootfs（失败即终止） ----
 RUN mkdir -p /tmp/rootfs && \
-	ls -l && \
 	mv rootfs.gz /tmp/rootfs && \
 	cd /tmp/rootfs && \
 	(zcat rootfs.gz 2>/dev/null || lzma d rootfs.gz -so) | cpio -id && \
 	rm rootfs.gz && \
-	cd / && \
-	sh /gen-slitaz64d.sh && \
-	cp -f /patches/usr/bin/harddiskinstall.sh /tmp/rootfs/usr/bin/harddiskinstall.sh && \
+	echo "=== rootfs extracted: $(find . -type f | wc -l) files, busybox: $(test -f bin/busybox && echo ok) ==="
+
+# ---- 2. gen 装包：先修 tazpkg 镜像源并 recharge（gen 里 tazpkg get 需要索引，
+#      否则 wqy-microhei/locale-zh_CN 等网络包全部下载失败 = 中文乱码）----
+# gen 末尾 chroot 的 `tazpkg -b sudo` 会退出非零（上游怪癖），不能因此中断：
+# 用 `|| echo WARNING` 容错，注入在独立 RUN 中执行不受影响。
+RUN echo "http://mirror1.slitaz.org/packages/cooking/" > /var/lib/tazpkg/mirror && \
+	tazpkg recharge || echo "WARNING: tazpkg recharge failed"; \
+	sh /gen-slitaz64d.sh || echo "WARNING: gen-slitaz64d.sh exited nonzero (known tazpkg -b sudo quirk), continuing"; \
+	echo "=== gen done, installed pkgs: $(ls /tmp/rootfs/var/lib/tazpkg/installed | wc -l) ==="
+
+# ---- 3. 注入修复版 harddiskinstall.sh ----
+RUN cp -f /patches/usr/bin/harddiskinstall.sh /tmp/rootfs/usr/bin/harddiskinstall.sh && \
 	chmod 755 /tmp/rootfs/usr/bin/harddiskinstall.sh && \
-	sh /patches/usr/bin/docker20-upgrade.sh && \
-	sh /patches/usr/bin/ca-certs-inject.sh && \
-	mkdir -p /tmp/rootfs/usr/share/boot/grub2-efi/winly && \
-	cp -f /patches/usr/share/boot/grub2-efi/bootx64.efi /tmp/rootfs/usr/share/boot/grub2-efi/bootx64.efi 2>/dev/null || true && \
-	cp -f /patches/usr/share/boot/grub2-efi/winly/*.pf2 /tmp/rootfs/usr/share/boot/grub2-efi/winly/ 2>/dev/null || true && \
-	cd /tmp/rootfs && \
-	ls -l usr/bin/docker* && \
-	ls etc/ssl/certs | head -5 && \
-	find . -print | cpio -o -H newc | lzma e -si -so > ../rootfs-new.gz
+	echo "harddiskinstall.sh -> $(wc -c < /tmp/rootfs/usr/bin/harddiskinstall.sh) bytes"
+
+# ---- 4. Docker 17.03 -> 20.10.24 ----
+RUN sh /patches/usr/bin/docker20-upgrade.sh
+
+# ---- 5. CA 证书注入 ----
+RUN sh /patches/usr/bin/ca-certs-inject.sh
+
+# ---- 6. 恢复 sudocn 的 /usr/bin/sudo（链式构建历史上被写成 0 字节）----
+RUN mkdir -p /sudocnfix && cd /sudocnfix && \
+	cpio -idm < /sudocn-1.8.4.tazpkg && \
+	(zcat fs.cpio.lzma 2>/dev/null || lzma d fs.cpio.lzma -so) | cpio -idm && \
+	if [ -d fs ]; then FSDIR=fs; else FSDIR=.; fi && \
+	for f in usr/bin/sudo usr/bin/sudoedit usr/sbin/visudo usr/lib/sudoers.so usr/lib/sudo_noexec.so etc/sudoers; do \
+		if [ -s "$FSDIR/$f" ]; then mkdir -p "/tmp/rootfs/$(dirname $f)" && cp -f "$FSDIR/$f" "/tmp/rootfs/$f"; fi; \
+	done; \
+	chmod 4755 /tmp/rootfs/usr/bin/sudo && \
+	echo "sudo restored: $(wc -c < /tmp/rootfs/usr/bin/sudo) bytes"
+
+# ---- 7. EFI 资源（可选：缺失时仅警告，BIOS/GRUB legacy 路径不受影响）----
+RUN mkdir -p /tmp/rootfs/usr/share/boot/grub2-efi/winly ; \
+	[ -f /patches/usr/share/boot/grub2-efi/bootx64.efi ] && cp -f /patches/usr/share/boot/grub2-efi/bootx64.efi /tmp/rootfs/usr/share/boot/grub2-efi/ ; \
+	cp -f /patches/usr/share/boot/grub2-efi/winly/*.pf2 /tmp/rootfs/usr/share/boot/grub2-efi/winly/ 2>/dev/null ; \
+	echo "EFI resources injected: $(find /tmp/rootfs/usr/share/boot/grub2-efi -type f 2>/dev/null | wc -l) files"
+
+# ---- 8. 硬校验注入结果 + 重打包（任何一项不满足都让构建失败）----
+RUN cd /tmp/rootfs && \
+	grep -qa "20.10.24" usr/bin/docker && \
+	grep -qa "20.10.24" usr/bin/dockerd && \
+	grep -qa "storage-driver" etc/docker/daemon.json && \
+	test -s usr/bin/sudo && \
+	test -s etc/ssl/certs/ca-certificates.crt && \
+	test "$(wc -c < usr/bin/harddiskinstall.sh)" -gt 5000 && \
+	test -d usr/share/fonts/wqy-microhei && \
+	echo "=== ALL INJECTIONS VERIFIED (docker 20.10.24 / CA / harddiskinstall / sudo / wqy) ===" && \
+	find . -print | cpio -o -H newc | lzma e -si -so > /rootfs-new.gz && \
+	ls -l /rootfs-new.gz
