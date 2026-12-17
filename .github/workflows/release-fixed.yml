@@ -4,7 +4,7 @@
 #   2. 只构建 core64-cn-docker 一个 ISO（用户实测验证的版本）
 #   3. Docker 17.03-ce 升级到官方 20.10.24 静态二进制
 #   4. 补全 rootfs 缺失的 CA 证书
-#   5. 预下载 wqy/locale/bash 离线兜底（tazpkg 镜像源 301 重定向问题）
+#   5. 预下载 wqy/locale/bash/rsync/iptables 离线兜底（tazpkg 镜像源 301 重定向问题）
 #   6. 构建成功后用 softprops/action-gh-release 自动发 release
 # 触发方式：GitHub 网页 Actions → "Release fixed core64d ISO" → Run workflow
 name: Release fixed core64d ISO
@@ -105,19 +105,25 @@ jobs:
           echo "certs: $(ls patches/ca/certs | wc -l) files, mozilla: $(ls patches/ca/mozilla | wc -l) crt"
           head -2 patches/ca/certs/ca-certificates.crt
 
-      - name: Download zh font + locale + bash packages (final mirror, no redirect)
+      - name: Download zh font + locale + bash + rsync + iptables packages (final mirror, no redirect)
         run: |
           # mirror1.slitaz.org 会 301 到 mirror.slitaz.org，tazpkg 不跟随重定向 → 网络包全部下载失败
-          # 这里直接从最终镜像源下载 wqy 字体包 + locale-zh_CN 包 + bash 包进 packages/，
-          # 由 Dockerfile 在容器内离线安装（gen 网络失败也有兜底）
-          # bash 是关键：gen 把 /etc/passwd 的 shell 改成 /bin/bash，bash 装不上则
-          # sudo -i / su root 全报 "sudo: /bin/bash: command not found"
+          # 这里直接从最终镜像源下载关键包进 packages/，由 Dockerfile 在容器内离线安装
+          # bash:      gen 把 /etc/passwd 的 shell 改成 /bin/bash，缺 bash 则 sudo -i / su root 报 command not found
+          # rsync:     harddiskinstall.sh line 91 用 rsync 拷系统，缺它 = 硬盘安装"复制失败"（实测踩坑）
+          # iptables + linux64-netfilter: dockerd 20.10 启动要建 NAT 链，缺 iptables 起不来（实测踩坑）
           timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/wqy-microhei-0.2.0-beta.tazpkg -O packages/wqy-microhei.tazpkg || echo "::warning::wqy download failed"
           timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/locale-zh_CN-261127.tazpkg -O packages/locale-zh_CN.tazpkg || echo "::warning::locale download failed"
           timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/bash-5.1.16.tazpkg -O packages/bash.tazpkg || echo "::warning::bash download failed"
+          timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/rsync-3.5.2.tazpkg -O packages/rsync.tazpkg || echo "::warning::rsync download failed"
+          timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/iptables-1.8.7.tazpkg -O packages/iptables.tazpkg || echo "::warning::iptables download failed"
+          timeout 180 wget -q http://mirror.slitaz.org/packages/cooking/linux64-netfilter-3.16.55.tazpkg -O packages/linux64-netfilter.tazpkg || echo "::warning::netfilter download failed"
           echo "7247371d396f0cbecc9ff4dff3b14803  packages/wqy-microhei.tazpkg" | md5sum -c || echo "::warning::wqy md5 mismatch"
           echo "0219a42785916983090533f2bfe04972  packages/locale-zh_CN.tazpkg" | md5sum -c || echo "::warning::locale md5 mismatch"
           echo "d7bd9582cfd53a155b7ed8b0e8079e83  packages/bash.tazpkg" | md5sum -c || echo "::warning::bash md5 mismatch"
+          echo "68a89acb4bdea644857500ae88785c3f  packages/rsync.tazpkg" | md5sum -c || echo "::warning::rsync md5 mismatch"
+          echo "625f39491625c531137161d37f3fb814  packages/iptables.tazpkg" | md5sum -c || echo "::warning::iptables md5 mismatch"
+          echo "b01a4efb91de0233952ddab62c4dc1b1  packages/linux64-netfilter.tazpkg" | md5sum -c || echo "::warning::netfilter md5 mismatch"
           ls -l packages/
 
       - name: docker build fixed rootfs64d
