@@ -1,19 +1,12 @@
 FROM slitazcn/slitaz-5.0-base
-# v6（重要转折）：底座不再用 vanilla rolling rootfs + gen 装包重建，而是直接采用上游
-# teasiu/slitaz5cn release 2022.09.26-1943 的已知良好 rootfs（用户实测本机可正常使用）。
-# 重建路线的教训（2026-12-17 实测连环踩坑）：gen 装包依赖 tazpkg 网络下载，
-# mirror1 301 重定向/包索引失败导致 bash/rsync/iptables 等关键包缺失 →
-# sudo -i 挂（/bin/bash not found）、硬盘安装 rsync not found、dockerd 起不来。
-# 而已知良好 rootfs（2022.09.26-1943）自带全部这些组件：
-#   bash / sudo / rsync(全依赖库) / iptables(libxtables) / netfilter 内核模块 /
-#   cgroupfs-mount / dockerd init 脚本 / locale zh_CN。
-# 唯一缺陷是原版 harddiskinstall.sh（2165B）无法完成硬盘安装 → 这正是本仓库的核心修复。
-# 因此只叠加修复，不做任何重建：harddiskinstall.sh 修复版 + docker 20.10.24 + CA 证书。
-# 小增强：注入 wqy-microhei 中文字体（纯文件拷贝，无依赖；原版无 CJK 字体）。
+# v7：小内存（1GB）优先 —— 底座 = 上游 teasiu/slitaz5cn release 2022.09.26-1943 已知良好 rootfs，
+# 不升级 Docker（v6 教训：Docker 20 静态二进制解压后比 17 大 ~160MB，rootfs 427MB→~590MB，
+# 1GB 内存 Live 启动 OOM 进不去；17.03 是原版本就能正常跑的版本）。
+# 只叠加：① harddiskinstall.sh 修复版（核心）② CA 证书（小，~1MB）③ wqy 中文字体（小）。
+# 底座自带 bash/sudo/rsync/iptables/netfilter/cgroupfs-mount/locale zh_CN，零装包。
 COPY ./iso-old64/rootfs.gz ./
 COPY ./packages/wqy-microhei.tazpkg /wqy.tazpkg
 COPY ./patches /patches
-COPY ./docker20bin /docker20bin
 COPY ./patches/ca /ca_tmp
 
 # ---- 1. 解包已知良好 rootfs（含底座 sanity 检查）----
@@ -24,18 +17,15 @@ RUN mkdir -p /tmp/rootfs && \
 	rm rootfs.gz && \
 	echo "=== base sanity: bash=$(test -s bin/bash && echo ok || echo MISSING) sudo=$(test -s usr/bin/sudo && echo ok || echo MISSING) rsync=$(test -s usr/bin/rsync && echo ok || echo MISSING) iptables=$(test -s usr/sbin/iptables && echo ok || echo MISSING) netfilter=$(test -d lib/modules/3.16.55-slitaz64/kernel/net/netfilter && echo ok || echo MISSING) dockerd17=$(test -s usr/bin/dockerd && echo ok || echo MISSING) ==="
 
-# ---- 2. 注入修复版 harddiskinstall.sh ----
+# ---- 2. 注入修复版 harddiskinstall.sh（核心修复）----
 RUN cp -f /patches/usr/bin/harddiskinstall.sh /tmp/rootfs/usr/bin/harddiskinstall.sh && \
 	chmod 755 /tmp/rootfs/usr/bin/harddiskinstall.sh && \
 	echo "harddiskinstall.sh -> $(wc -c < /tmp/rootfs/usr/bin/harddiskinstall.sh) bytes"
 
-# ---- 3. Docker 17.03 -> 20.10.24 ----
-RUN sh /patches/usr/bin/docker20-upgrade.sh
-
-# ---- 4. CA 证书注入 ----
+# ---- 3. CA 证书注入 ----
 RUN sh /patches/usr/bin/ca-certs-inject.sh
 
-# ---- 5. wqy 中文字体（纯文件拷贝增强；tazpkg 包 = cpio 外壳 + fs.cpio.lzma）----
+# ---- 4. wqy 中文字体（纯文件拷贝增强；tazpkg 包 = cpio 外壳 + fs.cpio.lzma）----
 RUN mkdir -p /wqyfix && cd /wqyfix && \
 	cpio -idm < /wqy.tazpkg && \
 	(zcat fs.cpio.lzma 2>/dev/null || lzma d fs.cpio.lzma -so) | cpio -idm && \
@@ -43,18 +33,16 @@ RUN mkdir -p /wqyfix && cd /wqyfix && \
 	cp -a fs/usr/share/fonts/truetype/WenQuanYi/. /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi/ && \
 	echo "wqy font: $(ls /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi/ | wc -l) files"
 
-# ---- 6. 硬校验 + 重打包（逐项 PASS/FAIL，任何一项失败即构建失败）----
+# ---- 5. 硬校验 + 重打包（逐项 PASS/FAIL）----
 RUN cd /tmp/rootfs && \
-	grep -qa "20.10.24" usr/bin/docker && echo "PASS: docker client 20.10.24" || { echo "FAIL: docker client"; exit 1; } && \
-	grep -qa "20.10.24" usr/bin/dockerd && echo "PASS: dockerd 20.10.24" || { echo "FAIL: dockerd"; exit 1; } && \
-	grep -q "storage-driver" etc/docker/daemon.json && echo "PASS: daemon.json" || { echo "FAIL: daemon.json"; exit 1; } && \
 	test -s usr/bin/sudo && echo "PASS: sudo (base native)" || { echo "FAIL: sudo"; exit 1; } && \
 	test -s bin/bash && echo "PASS: /bin/bash (base native)" || { echo "FAIL: bash"; exit 1; } && \
 	test -s usr/bin/rsync && echo "PASS: rsync (base native)" || { echo "FAIL: rsync"; exit 1; } && \
 	test -s usr/sbin/iptables && echo "PASS: iptables (base native)" || { echo "FAIL: iptables"; exit 1; } && \
 	test -d lib/modules/3.16.55-slitaz64/kernel/net/netfilter && echo "PASS: netfilter modules (base native)" || { echo "FAIL: netfilter"; exit 1; } && \
+	grep -qa "17.03" usr/bin/dockerd && echo "PASS: dockerd 17.03 (base native, 1GB-friendly)" || { echo "FAIL: dockerd 17.03"; exit 1; } && \
 	test -s etc/ssl/certs/ca-certificates.crt && echo "PASS: CA bundle" || { echo "FAIL: CA"; exit 1; } && \
-	test "$(wc -c < usr/bin/harddiskinstall.sh)" -gt 5000 && echo "PASS: harddiskinstall.sh" || { echo "FAIL: harddiskinstall"; exit 1; } && \
+	test "$(wc -c < usr/bin/harddiskinstall.sh)" -gt 5000 && echo "PASS: harddiskinstall.sh (fixed)" || { echo "FAIL: harddiskinstall"; exit 1; } && \
 	test -s usr/share/fonts/truetype/WenQuanYi/wqy-microhei.ttc && echo "PASS: wqy font" || { echo "FAIL: wqy font"; exit 1; } && \
 	echo "=== ALL CHECKS PASSED ===" && \
 	find . -print | cpio -o -H newc | lzma e -si -so > /rootfs-new.gz && \

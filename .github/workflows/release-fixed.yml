@@ -1,8 +1,8 @@
-# 修复版 ISO 构建 + 自动 release（v6：已知良好底座）
-# v6 核心变化：底座不再从 vanilla rolling ISO 重建 + gen 装包（那条路线因 tazpkg 网络装包
-# 失败连环踩坑：bash/rsync/iptables 缺失 → sudo 挂/硬盘安装失败/dockerd 起不来），
-# 而是直接采用上游 teasiu/slitaz5cn release 2022.09.26-1943 的已知良好 rootfs
-# （用户实测本机可正常使用），只叠加三项修复：harddiskinstall.sh / docker 20.10.24 / CA。
+# 修复版 ISO 构建 + 自动 release（v7：小内存优先，已知良好底座 + 仅硬盘安装修复）
+# v7 核心变化：不升级 Docker（v6 教训：Docker 20 静态二进制让 rootfs 427MB→~590MB，
+# 1GB 内存 Live 启动 OOM）。底座 = 上游 release 2022.09.26-1943（1GB 实测能进），
+# 只叠加：harddiskinstall.sh 修复版（核心）+ CA 证书 + wqy 中文字体（都是小文件）。
+# Docker 保持底座自带的 17.03（原版可正常使用；装完硬盘后想升 20 再单独处理）。
 # 触发方式：GitHub 网页 Actions → "Release fixed core64d ISO" → Run workflow
 name: Release fixed core64d ISO
 
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build:
-    name: 基于已知良好底座构建修复版 ISO
+    name: 构建小内存友好修复版 ISO
     runs-on: ubuntu-22.04
     if: github.event.repository.owner.id == github.event.sender.id
 
@@ -32,21 +32,13 @@ jobs:
 
       - name: Download known-good base ISO (teasiu release 2022.09.26-1943)
         run: |
-          # 用户实测可正常使用的版本：bash/sudo/rsync/iptables/netfilter 全部自带，
-          # 唯一缺陷是原版 harddiskinstall.sh —— 由 patches/ 修复
+          # 用户实测 1GB 内存可正常 Live 启动的版本；唯一缺陷是原版 harddiskinstall.sh
           wget -q --tries=3 https://github.com/teasiu/slitaz5cn/releases/download/2022.09.26-1943/slitaz5.0-rolling-core64-cn-docker.iso
           mkdir -p iso-old64
           7z x slitaz5.0-rolling-core64-cn-docker.iso -y -o./iso-old64 >/dev/null
           test -s iso-old64/rootfs.gz
           md5sum iso-old64/rootfs.gz
           ls iso-old64/
-
-      - name: Download Docker 20.10.24 static binaries
-        run: |
-          wget -q --tries=3 https://download.docker.com/linux/static/stable/x86_64/docker-20.10.24.tgz
-          mkdir docker20bin
-          tar xzf docker-20.10.24.tgz -C docker20bin --strip-components=1
-          ls -l docker20bin/
 
       - name: Download wqy-microhei font package (MD5 verified)
         run: |
@@ -104,6 +96,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
-          name: SliTaz 5 core64-cn 修复版(已知良好底座) ${{ steps.tag.outputs.release_tag }}
+          name: SliTaz 5 core64-cn 修复版(1GB友好) ${{ steps.tag.outputs.release_tag }}
           body_path: release-notes.md
           files: slitaz-fixed-artifact/*
