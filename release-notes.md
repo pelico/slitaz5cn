@@ -14,6 +14,11 @@
 - 存储驱动固定为 **vfs**：内核 3.16.55 无 overlayfs，且 Docker 20.10 已移除 aufs。
 - 修复了原 `daemon.json` 的 JSON 语法错误（保留阿里云 registry mirror）。
 
+## CA 证书补全
+- 原系统完全没有 CA 证书（无 `/etc/ssl` 目录），HTTPS 拉镜像、git clone 全部失败。
+- 注入来自 Ubuntu 22.04 的完整证书集：`/etc/ssl/certs/ca-certificates.crt` bundle +
+  hash 符号链接 + `/usr/share/ca-certificates/mozilla/` 源证书。
+
 ## 安装步骤
 1. 用 GParted 对目标盘建 msdos/MBR 分区表，分一个 ext3/ext4 分区（如 sda1）。
    ext3 最稳；若用 ext4 请确保无 64bit/metadata_csum 特性。
@@ -23,4 +28,5 @@
 
 ## 校验
 - ISO: `slitaz5.0-core64-cn-docker-fixed.iso`
-- 系统内验证：`docker version` 应显示 20.10.24；`docker info` 存储驱动为 vfs。
+- 系统内验证：`docker version` 应显示 20.10.24；`docker info` 存储驱动为 vfs；
+  `curl -I https://registry-1.docker.io/v2/` 返回 401 即 TLS 握手成功（证书生效）。
