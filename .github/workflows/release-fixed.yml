@@ -3,7 +3,8 @@
 #   1. 只用 dockerfile-rootfs64d-fixed（注入修复后的 harddiskinstall.sh）
 #   2. 只构建 core64-cn-docker 一个 ISO（用户实测验证的版本）
 #   3. Docker 17.03-ce 升级到官方 20.10.24 静态二进制
-#   4. 构建成功后用 softprops/action-gh-release 自动发 release
+#   4. 补全 rootfs 缺失的 CA 证书
+#   5. 构建成功后用 softprops/action-gh-release 自动发 release
 # 触发方式：GitHub 网页 Actions → "Release fixed core64d ISO" → Run workflow
 name: Release fixed core64d ISO
 
@@ -74,6 +75,16 @@ jobs:
           # 字体来自 ISO 里的 winly 目录（若有），否则跳过；BIOS 路径不依赖字体
           find ./iso-old64 -iname '*.pf2' -exec cp -f {} patches/usr/share/boot/grub2-efi/winly/ \; 2>/dev/null || true
           ls -l patches/usr/share/boot/grub2-efi/
+
+      - name: Collect CA certificates from runner
+        run: |
+          # SliTaz rootfs 完全没有 CA 证书（无 /etc/ssl 目录）→ docker pull / git https 全挂
+          # 用 runner(Ubuntu 22.04) 自带的完整证书集：hash 符号链接 + ca-certificates.crt bundle
+          mkdir -p patches/ca/certs patches/ca/mozilla
+          cp -a /etc/ssl/certs/. patches/ca/certs/
+          cp -a /usr/share/ca-certificates/mozilla/. patches/ca/mozilla/ 2>/dev/null || true
+          echo "certs: $(ls patches/ca/certs | wc -l) files, mozilla: $(ls patches/ca/mozilla | wc -l) crt"
+          head -2 patches/ca/certs/ca-certificates.crt
 
       - name: docker build fixed rootfs64d
         run: |
