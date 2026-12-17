@@ -2,9 +2,7 @@
 # 与原 main.yml 的差异：
 #   1. 只用 dockerfile-rootfs64d-fixed（注入修复后的 harddiskinstall.sh）
 #   2. 只构建 core64-cn-docker 一个 ISO（用户实测验证的版本）
-#   3. Docker 17.03-ce 升级到官方 20.10.24 静态二进制
-#   4. 补全 rootfs 缺失的 CA 证书
-#   5. 构建成功后用 softprops/action-gh-release 自动发 release
+#   3. 构建成功后用 softprops/action-gh-release 自动发 release
 # 触发方式：GitHub 网页 Actions → "Release fixed core64d ISO" → Run workflow
 name: Release fixed core64d ISO
 
@@ -71,10 +69,28 @@ jobs:
       - name: Extract EFI resources from ISO into patches
         run: |
           mkdir -p patches/usr/share/boot/grub2-efi/winly
-          cp -f ./iso-old64/efi/boot/bootx64.efi patches/usr/share/boot/grub2-efi/bootx64.efi
+          # rolling ISO 里 EFI 文件的路径/大小写不定：ISO9660 解包常为 EFI/BOOT/BOOTX64.EFI 大写，
+          # 或 EFI 二进制只存在于 efiboot.img（FAT 镜像）里 —— 都做兜底
+          found=$(find ./iso-old64 -iname 'bootx64.efi' 2>/dev/null | head -1)
+          if [ -z "$found" ]; then
+            efiimg=$(find ./iso-old64 -maxdepth 1 \( -iname 'efiboot.img' -o -iname 'efi.img' \) | head -1)
+            if [ -n "$efiimg" ]; then
+              echo "EFI not in tree, extracting from $efiimg"
+              mkdir -p efiimg_extract
+              7z x "$efiimg" -y -oefiimg_extract >/dev/null
+              found=$(find ./efiimg_extract -iname 'bootx64.efi' 2>/dev/null | head -1)
+              find ./efiimg_extract -iname '*.pf2' -exec cp -f {} patches/usr/share/boot/grub2-efi/winly/ \; 2>/dev/null || true
+            fi
+          fi
+          if [ -n "$found" ]; then
+            cp -f "$found" patches/usr/share/boot/grub2-efi/bootx64.efi
+            echo "EFI binary injected from: $found"
+          else
+            echo "::warning::No EFI binary found in rolling ISO - UEFI install unavailable, BIOS (GRUB legacy) path unaffected"
+          fi
           # 字体来自 ISO 里的 winly 目录（若有），否则跳过；BIOS 路径不依赖字体
           find ./iso-old64 -iname '*.pf2' -exec cp -f {} patches/usr/share/boot/grub2-efi/winly/ \; 2>/dev/null || true
-          ls -l patches/usr/share/boot/grub2-efi/
+          ls -l patches/usr/share/boot/grub2-efi/ || true
 
       - name: Collect CA certificates from runner
         run: |
