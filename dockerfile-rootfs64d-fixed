@@ -1,13 +1,15 @@
 FROM slitazcn/slitaz-5.0-base
-# 修复版构建（v3：多 RUN 隔离 + 逐项报错硬校验 + 中文包离线兜底）
+# 修复版构建（v4：多 RUN 隔离 + 逐项报错硬校验 + 中文/bash 离线兜底）
 # 教训：单条 RUN 里 "A && B && ... || true && C" 的 || true 会把前面所有失败洗白，
 # 导致 gen/注入失败后 repack 照样执行、构建报 success 但产物没有注入。
 # 现在每个阶段独立 RUN：失败可见、互不掩盖；repack 前做硬校验。
 # 教训3：mirror1.slitaz.org 返回 301 到 mirror.slitaz.org，tazpkg 下载不跟随重定向，
 #        导致 gen 里所有网络包（wqy/locale-zh_CN/bash）全部下载失败 = 中文乱码。
-#        已改为直连 mirror.slitaz.org；wqy/locale 包由 workflow 预先下载进 packages/ 离线兜底。
+#        已改为直连 mirror.slitaz.org；wqy/locale/bash 包由 workflow 预先下载进 packages/ 离线兜底。
 #        另注意：wqy-microhei 包字体实际装在 /usr/share/fonts/truetype/WenQuanYi/wqy-microhei.ttc，
 #        旧校验检查的 usr/share/fonts/wqy-microhei 目录根本不存在（校验路径写错导致构建误报失败）。
+# 教训4：gen 把 /etc/passwd 的 root shell 改成 /bin/bash，bash 装不上则 sudo -i / su root 全报
+#        "sudo: /bin/bash: command not found"（用户实测踩坑），bash 必须离线兜底 + 硬校验。
 COPY ./iso-old64/boot/rootfs.gz ./packages/* ./
 COPY ./patches /patches
 COPY ./docker20bin /docker20bin
@@ -22,7 +24,7 @@ RUN mkdir -p /tmp/rootfs && \
 	echo "=== rootfs extracted: $(find . -type f | wc -l) files, busybox: $(test -f bin/busybox && echo ok) ==="
 
 # ---- 2. gen 装包：先修 tazpkg 镜像源并 recharge（gen 里 tazpkg get 需要索引，
-#      否则 wqy-microhei/locale-zh_CN 等网络包全部下载失败 = 中文乱码）----
+#      否则 wqy-microhei/locale-zh_CN/bash 等网络包全部下载失败）----
 # gen 末尾 chroot 的 `tazpkg -b sudo` 会退出非零（上游怪癖），不能因此中断：
 # 用 `|| echo WARNING` 容错，注入在独立 RUN 中执行不受影响。
 RUN echo "http://mirror.slitaz.org/packages/cooking/" > /var/lib/tazpkg/mirror && \
@@ -30,12 +32,13 @@ RUN echo "http://mirror.slitaz.org/packages/cooking/" > /var/lib/tazpkg/mirror &
 	sh /gen-slitaz64d.sh || echo "WARNING: gen-slitaz64d.sh exited nonzero (known tazpkg -b sudo quirk), continuing"; \
 	echo "=== gen done, installed pkgs: $(ls /tmp/rootfs/var/lib/tazpkg/installed | wc -l) ==="
 
-# ---- 2b. 中文支持离线兜底：packages/ 里的 wqy/locale 包由 workflow 预先下载（最终镜像源，
-#      无重定向），此处离线安装，gen 的网络下载失败也能保证字体/locale 装上 ----
+# ---- 2b. 中文/bash 离线兜底：packages/ 里的 wqy/locale/bash 包由 workflow 预先下载（最终镜像源，
+#      无重定向），此处离线安装，gen 的网络下载失败也能保证装上 ----
 RUN cd / && \
 	tazpkg install /wqy-microhei*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: wqy vendored install failed (final check will catch)"; \
 	tazpkg install /locale-zh_CN*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: locale vendored install failed (final check will catch)"; \
-	echo "=== zh fallback: font=$(ls /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi/ 2>/dev/null | wc -l) files, locale=$(test -s /tmp/rootfs/usr/share/i18n/locales/zh_CN && echo ok || echo MISSING) ==="
+	tazpkg install /bash*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: bash vendored install failed (final check will catch)"; \
+	echo "=== zh/bash fallback: font=$(ls /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi/ 2>/dev/null | wc -l) files, locale=$(test -s /tmp/rootfs/usr/share/i18n/locales/zh_CN && echo ok || echo MISSING), bash=$(test -s /tmp/rootfs/bin/bash && echo ok || echo MISSING) ==="
 
 # ---- 3. 注入修复版 harddiskinstall.sh ----
 RUN cp -f /patches/usr/bin/harddiskinstall.sh /tmp/rootfs/usr/bin/harddiskinstall.sh && \
@@ -76,6 +79,7 @@ RUN cd /tmp/rootfs && \
 	test "$(wc -c < usr/bin/harddiskinstall.sh)" -gt 5000 && echo "PASS: harddiskinstall.sh" || { echo "FAIL: harddiskinstall.sh too small"; exit 1; } && \
 	test -s usr/share/fonts/truetype/WenQuanYi/wqy-microhei.ttc && echo "PASS: wqy-microhei font" || { echo "FAIL: wqy font missing (real path: usr/share/fonts/truetype/WenQuanYi/)"; exit 1; } && \
 	test -s usr/share/i18n/locales/zh_CN && echo "PASS: locale zh_CN" || { echo "FAIL: locale zh_CN missing"; exit 1; } && \
+	test -s bin/bash && echo "PASS: /bin/bash" || { echo "FAIL: /bin/bash missing (sudo -i / su root will break)"; exit 1; } && \
 	echo "=== ALL INJECTIONS VERIFIED ===" && \
 	find . -print | cpio -o -H newc | lzma e -si -so > /rootfs-new.gz && \
 	ls -l /rootfs-new.gz
