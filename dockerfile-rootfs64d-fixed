@@ -1,95 +1,61 @@
 FROM slitazcn/slitaz-5.0-base
-# 修复版构建（v5：多 RUN 隔离 + 逐项报错硬校验 + 关键包离线兜底）
-# 教训：单条 RUN 里 "A && B && ... || true && C" 的 || true 会把前面所有失败洗白，
-# 导致 gen/注入失败后 repack 照样执行、构建报 success 但产物没有注入。
-# 现在每个阶段独立 RUN：失败可见、互不掩盖；repack 前做硬校验。
-# 教训3：mirror1.slitaz.org 返回 301 到 mirror.slitaz.org，tazpkg 下载不跟随重定向，
-#        导致 gen 里所有网络包（wqy/locale-zh_CN/bash）全部下载失败 = 中文乱码。
-#        已改为直连 mirror.slitaz.org；关键包由 workflow 预先下载进 packages/ 离线兜底。
-#        另注意：wqy-microhei 包字体实际装在 /usr/share/fonts/truetype/WenQuanYi/wqy-microhei.ttc，
-#        旧校验检查的 usr/share/fonts/wqy-microhei 目录根本不存在（校验路径写错导致构建误报失败）。
-# 教训4：gen 把 /etc/passwd 的 root shell 改成 /bin/bash，bash 装不上则 sudo -i / su root 全报
-#        "sudo: /bin/bash: command not found"（用户实测踩坑），bash 必须离线兜底 + 硬校验。
-# 教训5：harddiskinstall.sh 用 rsync 拷系统，重建的 rootfs 里没有 rsync = 硬盘安装
-#        "rsync: not found / 复制失败"（用户实测踩坑），rsync 必须离线兜底 + 硬校验。
-# 教训6：dockerd 20.10 启动要建 NAT 链，缺 iptables 直接起不来（用户实测踩坑），
-#        iptables + linux64-netfilter(3.16.55 内核模块) 必须离线兜底 + 硬校验。
-COPY ./iso-old64/boot/rootfs.gz ./packages/* ./
+# v6（重要转折）：底座不再用 vanilla rolling rootfs + gen 装包重建，而是直接采用上游
+# teasiu/slitaz5cn release 2022.09.26-1943 的已知良好 rootfs（用户实测本机可正常使用）。
+# 重建路线的教训（2026-12-17 实测连环踩坑）：gen 装包依赖 tazpkg 网络下载，
+# mirror1 301 重定向/包索引失败导致 bash/rsync/iptables 等关键包缺失 →
+# sudo -i 挂（/bin/bash not found）、硬盘安装 rsync not found、dockerd 起不来。
+# 而已知良好 rootfs（2022.09.26-1943）自带全部这些组件：
+#   bash / sudo / rsync(全依赖库) / iptables(libxtables) / netfilter 内核模块 /
+#   cgroupfs-mount / dockerd init 脚本 / locale zh_CN。
+# 唯一缺陷是原版 harddiskinstall.sh（2165B）无法完成硬盘安装 → 这正是本仓库的核心修复。
+# 因此只叠加修复，不做任何重建：harddiskinstall.sh 修复版 + docker 20.10.24 + CA 证书。
+# 小增强：注入 wqy-microhei 中文字体（纯文件拷贝，无依赖；原版无 CJK 字体）。
+COPY ./iso-old64/rootfs.gz ./
+COPY ./packages/wqy-microhei.tazpkg /wqy.tazpkg
 COPY ./patches /patches
 COPY ./docker20bin /docker20bin
 COPY ./patches/ca /ca_tmp
 
-# ---- 1. 解开 rolling rootfs（失败即终止） ----
+# ---- 1. 解包已知良好 rootfs（含底座 sanity 检查）----
 RUN mkdir -p /tmp/rootfs && \
 	mv rootfs.gz /tmp/rootfs && \
 	cd /tmp/rootfs && \
 	(zcat rootfs.gz 2>/dev/null || lzma d rootfs.gz -so) | cpio -id && \
 	rm rootfs.gz && \
-	echo "=== rootfs extracted: $(find . -type f | wc -l) files, busybox: $(test -f bin/busybox && echo ok) ==="
+	echo "=== base sanity: bash=$(test -s bin/bash && echo ok || echo MISSING) sudo=$(test -s usr/bin/sudo && echo ok || echo MISSING) rsync=$(test -s usr/bin/rsync && echo ok || echo MISSING) iptables=$(test -s usr/sbin/iptables && echo ok || echo MISSING) netfilter=$(test -d lib/modules/3.16.55-slitaz64/kernel/net/netfilter && echo ok || echo MISSING) dockerd17=$(test -s usr/bin/dockerd && echo ok || echo MISSING) ==="
 
-# ---- 2. gen 装包：先修 tazpkg 镜像源并 recharge（gen 里 tazpkg get 需要索引，
-#      否则 wqy-microhei/locale-zh_CN/bash 等网络包全部下载失败）----
-# gen 末尾 chroot 的 `tazpkg -b sudo` 会退出非零（上游怪癖），不能因此中断：
-# 用 `|| echo WARNING` 容错，注入在独立 RUN 中执行不受影响。
-RUN echo "http://mirror.slitaz.org/packages/cooking/" > /var/lib/tazpkg/mirror && \
-	tazpkg recharge || echo "WARNING: tazpkg recharge failed"; \
-	sh /gen-slitaz64d.sh || echo "WARNING: gen-slitaz64d.sh exited nonzero (known tazpkg -b sudo quirk), continuing"; \
-	echo "=== gen done, installed pkgs: $(ls /tmp/rootfs/var/lib/tazpkg/installed | wc -l) ==="
-
-# ---- 2b. 关键包离线兜底：packages/ 里的包由 workflow 预先下载（最终镜像源，无重定向），
-#      此处离线安装，gen 的网络下载失败也能保证装上 ----
-RUN cd / && \
-	tazpkg install /wqy-microhei*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: wqy vendored install failed (final check will catch)"; \
-	tazpkg install /locale-zh_CN*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: locale vendored install failed (final check will catch)"; \
-	tazpkg install /bash*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: bash vendored install failed (final check will catch)"; \
-	tazpkg install /rsync*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: rsync vendored install failed (final check will catch)"; \
-	tazpkg install /iptables*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: iptables vendored install failed (final check will catch)"; \
-	tazpkg install /linux64-netfilter*.tazpkg --root=/tmp/rootfs --nodeps --local --forced || echo "WARN: netfilter vendored install failed (final check will catch)"; \
-	echo "=== fallback: font=$(ls /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi/ 2>/dev/null | wc -l) files, locale=$(test -s /tmp/rootfs/usr/share/i18n/locales/zh_CN && echo ok || echo MISSING), bash=$(test -s /tmp/rootfs/bin/bash && echo ok || echo MISSING), rsync=$(test -s /tmp/rootfs/usr/bin/rsync && echo ok || echo MISSING), iptables=$(test -s /tmp/rootfs/usr/sbin/iptables && echo ok || echo MISSING), netfilter=$(test -d /tmp/rootfs/lib/modules/3.16.55-slitaz64/kernel/net/netfilter && echo ok || echo MISSING) ==="
-
-# ---- 3. 注入修复版 harddiskinstall.sh ----
+# ---- 2. 注入修复版 harddiskinstall.sh ----
 RUN cp -f /patches/usr/bin/harddiskinstall.sh /tmp/rootfs/usr/bin/harddiskinstall.sh && \
 	chmod 755 /tmp/rootfs/usr/bin/harddiskinstall.sh && \
 	echo "harddiskinstall.sh -> $(wc -c < /tmp/rootfs/usr/bin/harddiskinstall.sh) bytes"
 
-# ---- 4. Docker 17.03 -> 20.10.24 ----
+# ---- 3. Docker 17.03 -> 20.10.24 ----
 RUN sh /patches/usr/bin/docker20-upgrade.sh
 
-# ---- 5. CA 证书注入 ----
+# ---- 4. CA 证书注入 ----
 RUN sh /patches/usr/bin/ca-certs-inject.sh
 
-# ---- 6. 恢复 sudocn 的 /usr/bin/sudo（链式构建历史上被写成 0 字节）----
-RUN mkdir -p /sudocnfix && cd /sudocnfix && \
-	cpio -idm < /sudocn-1.8.4.tazpkg && \
+# ---- 5. wqy 中文字体（纯文件拷贝增强；tazpkg 包 = cpio 外壳 + fs.cpio.lzma）----
+RUN mkdir -p /wqyfix && cd /wqyfix && \
+	cpio -idm < /wqy.tazpkg && \
 	(zcat fs.cpio.lzma 2>/dev/null || lzma d fs.cpio.lzma -so) | cpio -idm && \
-	if [ -d fs ]; then FSDIR=fs; else FSDIR=.; fi && \
-	for f in usr/bin/sudo usr/bin/sudoedit usr/sbin/visudo usr/lib/sudoers.so usr/lib/sudo_noexec.so etc/sudoers; do \
-		if [ -s "$FSDIR/$f" ]; then mkdir -p "/tmp/rootfs/$(dirname $f)" && cp -f "$FSDIR/$f" "/tmp/rootfs/$f"; fi; \
-	done; \
-	chmod 4755 /tmp/rootfs/usr/bin/sudo && \
-	echo "sudo restored: $(wc -c < /tmp/rootfs/usr/bin/sudo) bytes"
+	mkdir -p /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi && \
+	cp -a fs/usr/share/fonts/truetype/WenQuanYi/. /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi/ && \
+	echo "wqy font: $(ls /tmp/rootfs/usr/share/fonts/truetype/WenQuanYi/ | wc -l) files"
 
-# ---- 7. EFI 资源（可选：缺失时仅警告，BIOS/GRUB legacy 路径不受影响）----
-RUN mkdir -p /tmp/rootfs/usr/share/boot/grub2-efi/winly ; \
-	[ -f /patches/usr/share/boot/grub2-efi/bootx64.efi ] && cp -f /patches/usr/share/boot/grub2-efi/bootx64.efi /tmp/rootfs/usr/share/boot/grub2-efi/ ; \
-	cp -f /patches/usr/share/boot/grub2-efi/winly/*.pf2 /tmp/rootfs/usr/share/boot/grub2-efi/winly/ 2>/dev/null ; \
-	echo "EFI resources injected: $(find /tmp/rootfs/usr/share/boot/grub2-efi -type f 2>/dev/null | wc -l) files"
-
-# ---- 8. 硬校验注入结果 + 重打包（每项检查独立报告，失败时日志直接指出哪项挂了）----
-# 注意：wqy-microhei 包的字体真实路径是 usr/share/fonts/truetype/WenQuanYi/wqy-microhei.ttc
+# ---- 6. 硬校验 + 重打包（逐项 PASS/FAIL，任何一项失败即构建失败）----
 RUN cd /tmp/rootfs && \
-	grep -qa "20.10.24" usr/bin/docker && echo "PASS: docker client 20.10.24" || { echo "FAIL: docker client missing 20.10.24"; exit 1; } && \
-	grep -qa "20.10.24" usr/bin/dockerd && echo "PASS: dockerd 20.10.24" || { echo "FAIL: dockerd missing 20.10.24"; exit 1; } && \
+	grep -qa "20.10.24" usr/bin/docker && echo "PASS: docker client 20.10.24" || { echo "FAIL: docker client"; exit 1; } && \
+	grep -qa "20.10.24" usr/bin/dockerd && echo "PASS: dockerd 20.10.24" || { echo "FAIL: dockerd"; exit 1; } && \
 	grep -q "storage-driver" etc/docker/daemon.json && echo "PASS: daemon.json" || { echo "FAIL: daemon.json"; exit 1; } && \
-	test -s usr/bin/sudo && echo "PASS: sudo" || { echo "FAIL: usr/bin/sudo missing or empty"; exit 1; } && \
-	test -s etc/ssl/certs/ca-certificates.crt && echo "PASS: CA bundle" || { echo "FAIL: CA bundle missing"; exit 1; } && \
-	test "$(wc -c < usr/bin/harddiskinstall.sh)" -gt 5000 && echo "PASS: harddiskinstall.sh" || { echo "FAIL: harddiskinstall.sh too small"; exit 1; } && \
-	test -s usr/share/fonts/truetype/WenQuanYi/wqy-microhei.ttc && echo "PASS: wqy-microhei font" || { echo "FAIL: wqy font missing (real path: usr/share/fonts/truetype/WenQuanYi/)"; exit 1; } && \
-	test -s usr/share/i18n/locales/zh_CN && echo "PASS: locale zh_CN" || { echo "FAIL: locale zh_CN missing"; exit 1; } && \
-	test -s bin/bash && echo "PASS: /bin/bash" || { echo "FAIL: /bin/bash missing (sudo -i / su root will break)"; exit 1; } && \
-	test -s usr/bin/rsync && echo "PASS: rsync" || { echo "FAIL: rsync missing (harddiskinstall will fail)"; exit 1; } && \
-	test -s usr/sbin/iptables && echo "PASS: iptables" || { echo "FAIL: iptables missing (dockerd will not start)"; exit 1; } && \
-	test -d lib/modules/3.16.55-slitaz64/kernel/net/netfilter && echo "PASS: netfilter modules" || { echo "FAIL: netfilter kernel modules missing (docker networking broken)"; exit 1; } && \
-	echo "=== ALL INJECTIONS VERIFIED ===" && \
+	test -s usr/bin/sudo && echo "PASS: sudo (base native)" || { echo "FAIL: sudo"; exit 1; } && \
+	test -s bin/bash && echo "PASS: /bin/bash (base native)" || { echo "FAIL: bash"; exit 1; } && \
+	test -s usr/bin/rsync && echo "PASS: rsync (base native)" || { echo "FAIL: rsync"; exit 1; } && \
+	test -s usr/sbin/iptables && echo "PASS: iptables (base native)" || { echo "FAIL: iptables"; exit 1; } && \
+	test -d lib/modules/3.16.55-slitaz64/kernel/net/netfilter && echo "PASS: netfilter modules (base native)" || { echo "FAIL: netfilter"; exit 1; } && \
+	test -s etc/ssl/certs/ca-certificates.crt && echo "PASS: CA bundle" || { echo "FAIL: CA"; exit 1; } && \
+	test "$(wc -c < usr/bin/harddiskinstall.sh)" -gt 5000 && echo "PASS: harddiskinstall.sh" || { echo "FAIL: harddiskinstall"; exit 1; } && \
+	test -s usr/share/fonts/truetype/WenQuanYi/wqy-microhei.ttc && echo "PASS: wqy font" || { echo "FAIL: wqy font"; exit 1; } && \
+	echo "=== ALL CHECKS PASSED ===" && \
 	find . -print | cpio -o -H newc | lzma e -si -so > /rootfs-new.gz && \
 	ls -l /rootfs-new.gz
