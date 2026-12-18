@@ -10,6 +10,8 @@
 #   逐字节一致, md5 7e8d107770cf09e29846ae53239ff0c4)
 #   tazpkg 外层 cpio = receipt/fs.cpio.lzma/md5sum/files.list(无 fs/ 目录);
 #   内层 cpio 条目带 fs/ 前缀; 包内不带 config 文件
+# config 改动: ①开 MEMORY_HOTPLUG ②清空 CONFIG_CROSS_COMPILE(SliTaz 官方
+#   用 uclibc-x86_64- 交叉工具链, 容器没有, 必须用系统 gcc)
 name: Build kernel 3.16.55 with MEMORY_HOTPLUG
 
 on:
@@ -83,8 +85,12 @@ jobs:
 
       - name: Prepare config
         run: |
-          sed 's|# CONFIG_MEMORY_HOTPLUG is not set|CONFIG_MEMORY_HOTPLUG=y|' stock.config > build.config
+          # 开 hotplug + 清空 uclibc 交叉前缀(SliTaz 官方工具链, 容器里没有, 必须用系统 gcc)
+          sed -e 's|# CONFIG_MEMORY_HOTPLUG is not set|CONFIG_MEMORY_HOTPLUG=y|' \
+              -e 's|CONFIG_CROSS_COMPILE="uclibc-x86_64-"|CONFIG_CROSS_COMPILE=""|' \
+              stock.config > build.config
           grep -q "^CONFIG_MEMORY_HOTPLUG=y$" build.config || (echo "FATAL: sed failed" && exit 1)
+          grep "^CONFIG_CROSS_COMPILE=" build.config
           grep "^CONFIG_LOCALVERSION=" build.config
 
       - name: Build in xenial container
