@@ -3,6 +3,7 @@
 # 架构: 宿主 runner(ubuntu-22.04, node20 action 可用) 负责检出/打包/发布,
 #   编译在 docker run ubuntu:16.04(gcc 5.4, 3.16.55 compiler 头只认 gcc5) 里做,
 #   用 -v 挂载工作目录, 产物落回宿主 — 避开 job container 的 glibc/token 限制
+#   seccomp=unconfined: 此前 apt 安装中途被异常截断(疑似老镜像 syscall 被新 seccomp 误杀)
 # config 来源: packages/linux64-3.16.55.tazpkg 内的 vmlinuz(IKCONFIG 嵌入),
 #   用 python3 在宿主直接解 lzma 载荷 + gzip 解出(此前 extract-ikconfig 在 runner
 #   上产出 0 字节, 已弃用; 此 Python 逻辑已本地验证, 结果与目标机 /proc/config.gz
@@ -89,7 +90,7 @@ jobs:
       - name: Build in xenial container
         run: |
           set +e
-          docker run --rm -v "$PWD":/work -w /work ubuntu:16.04 bash -e -c '
+          docker run --name kbuild --security-opt seccomp=unconfined -v "$PWD":/work -w /work ubuntu:16.04 bash -e -c '
             apt-get update -qq
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential bc flex bison
             cp build.config .config
@@ -100,14 +101,20 @@ jobs:
             make INSTALL_MOD_PATH=/work/modout modules_install
             find /work/modout/lib/modules -name "*.ko" -exec strip --strip-unneeded {} \;
           ' > docker-build.log 2>&1
-          RC=$?
+          {
+            echo "== docker inspect"
+            docker inspect kbuild --format 'ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} FinishedAt={{.State.FinishedAt}}' 2>&1
+            echo "== disk"
+            df -h / /home/runner/work 2>&1 | head -5
+            echo "== dmesg oom"
+            sudo dmesg 2>/dev/null | grep -iE "oom|killed process" | tail -5
+            echo "== docker-build.log ($(wc -c < docker-build.log) bytes) full"
+            cat docker-build.log
+          } > build-diag.txt 2>&1
+          docker rm -f kbuild > /dev/null 2>&1 || true
           set -e
-          echo "docker exit code: $RC"
-          echo "disk:"; df -h / /home/runner/work 2>/dev/null | head -5
-          echo "oom check:"; sudo dmesg 2>/dev/null | grep -iE "oom|killed process" | tail -5 || true
-          echo "=== docker-build.log tail 40 ==="
-          tail -40 docker-build.log
-          test "$RC" = 0 || exit 1
+          grep -q "ExitCode=0" build-diag.txt || (cat build-diag.txt; exit 1)
+          grep "ExitCode=0" build-diag.txt
           sudo chown -R $(id -u):$(id -g) modout linux-3.16.55 2>/dev/null || true
           cp linux-3.16.55/arch/x86/boot/bzImage vmlinuz-3.16.55-slitaz64-hotplug
           cp linux-3.16.55/.config config-3.16.55-slitaz64-hotplug
@@ -132,16 +139,13 @@ jobs:
           set +e
           {
             echo "== files"
-            ls -la build.config stock.config docker-build.log linux-3.16.55.tar.xz 2>&1 | head -8
-            echo "== docker-build.log tail 120"
-            tail -120 docker-build.log 2>&1
-            echo "== last build files"
-            ls -la linux-3.16.55/.config modout 2>&1
-            ls -la linux-3.16.55/arch/x86/boot/bzImage 2>&1
+            ls -la build.config stock.config docker-build.log build-diag.txt linux-3.16.55.tar.xz 2>&1 | head -8
+            echo "== build-diag.txt"
+            cat build-diag.txt 2>&1 | head -200
           } > debug-log.txt 2>&1
           git config user.email "debug@actions.local"
           git config user.name "debug-actions"
-          git add debug-log.txt
+          git add debug-log.txt docker-build.log build-diag.txt 2>/dev/null || true
           git commit -m "debug log run ${{ github.run_id }}" || true
           git push --force origin HEAD:refs/heads/debug-logs || echo "push debug-logs failed"
           echo "debug committed to debug-logs branch"
