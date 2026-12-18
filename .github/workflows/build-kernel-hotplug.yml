@@ -9,7 +9,7 @@
 #   基础镜像无 python3, release id 解析用 grep+tr
 # 不用 actions/checkout / upload-artifact / softprops(node20 需 glibc>=2.28,
 #   xenial 只有 2.23), 检出用 git clone, release 用 curl 直传 REST API
-# 失败时 debug 日志通过 git push 直接提交到 main(debug-run-<id>.txt), 不走 API
+# 失败时: debug 日志 push 到 debug-logs 分支 + 创建 issue(带 base64 日志)
 name: Build kernel 3.16.55 with MEMORY_HOTPLUG
 
 on:
@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   build:
@@ -98,7 +99,9 @@ jobs:
           set +e
           {
             echo "== tools"
-            for t in cpio xz unlzma lzma gunzip unxz bunzip2 tr grep tail python3; do command -v $t || echo "MISSING: $t"; done
+            for t in cpio xz unlzma lzma gunzip unxz bunzip2 tr grep tail git curl; do command -v $t || echo "MISSING: $t"; done
+            echo "== TOKEN check"
+            echo "GITHUB_TOKEN length: ${#GITHUB_TOKEN}"
             echo "== outer cpio rerun"
             rm -rf /tmp/dbg && mkdir -p /tmp/dbg && cd /tmp/dbg
             cpio -idm < /repo/packages/linux64-3.16.55.tazpkg
@@ -115,17 +118,19 @@ jobs:
             echo "== lzma magic scan in vmlinuz"
             grep -abo $'\x5d\x00\x00\x00' /tmp/dbg/fs/boot/vmlinuz-3.16.55-slitaz64 | head -5
           } > /tmp/debug-log.txt 2>&1
-          cd /repo
-          git config user.email "actions@debug.local"
-          git config user.name "debug-actions"
-          cp /tmp/debug-log.txt debug-run-$GITHUB_RUN_ID.txt
-          git add debug-run-$GITHUB_RUN_ID.txt
-          git commit -m "debug log run $GITHUB_RUN_ID" || true
-          for i in 1 2 3; do
-            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main && break
-            git pull --rebase "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" main || true
-          done
-          echo "debug committed: debug-run-$GITHUB_RUN_ID.txt"
+          {
+            echo "== push log to branch debug-logs"
+            cd /repo
+            git config user.email "actions@debug.local"
+            git config user.name "debug-actions"
+            cp /tmp/debug-log.txt debug-log.txt
+            git add debug-log.txt; echo "add rc=$?"
+            git commit -m "debug log run $GITHUB_RUN_ID"; echo "commit rc=$?"
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/debug-logs; echo "push rc=$?"
+          } >> /tmp/debug-log.txt 2>&1
+          B64=$(base64 -w0 /tmp/debug-log.txt)
+          curl -sS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" -w "issue_http=%{http_code}\n" -d "{\"title\":\"kernel-build-debug-$GITHUB_RUN_ID\",\"body\":\"$B64\"}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues" -o /tmp/issue.json
+          echo "issue created (see repo issues)"
 
       - name: Create release and upload assets
         run: |
