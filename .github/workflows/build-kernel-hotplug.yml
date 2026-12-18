@@ -98,7 +98,8 @@ jobs:
             make -j$(nproc) bzImage modules
             make INSTALL_MOD_PATH=/work/modout modules_install
             find /work/modout/lib/modules -name "*.ko" -exec strip --strip-unneeded {} \;
-          '
+          ' > docker-build.log 2>&1 || (echo "--- docker build failed, last 60 lines:"; tail -60 docker-build.log; exit 1)
+          tail -5 docker-build.log
           sudo chown -R $(id -u):$(id -g) modout linux-3.16.55 2>/dev/null || true
           cp linux-3.16.55/arch/x86/boot/bzImage vmlinuz-3.16.55-slitaz64-hotplug
           cp linux-3.16.55/.config config-3.16.55-slitaz64-hotplug
@@ -123,9 +124,9 @@ jobs:
           set +e
           {
             echo "== files"
-            ls -la build.config linux-3.16.55.tar.xz 2>&1 | head -5
-            echo "== docker image"
-            docker images | head -5
+            ls -la build.config stock.config docker-build.log linux-3.16.55.tar.xz 2>&1 | head -8
+            echo "== docker-build.log tail 120"
+            tail -120 docker-build.log 2>&1
             echo "== last build files"
             ls -la linux-3.16.55/.config modout 2>&1
             ls -la linux-3.16.55/arch/x86/boot/bzImage 2>&1
@@ -134,5 +135,5 @@ jobs:
           git config user.name "debug-actions"
           git add debug-log.txt
           git commit -m "debug log run ${{ github.run_id }}" || true
-          git push origin HEAD:refs/heads/debug-logs || echo "push debug-logs failed"
+          git push --force origin HEAD:refs/heads/debug-logs || echo "push debug-logs failed"
           echo "debug committed to debug-logs branch"
