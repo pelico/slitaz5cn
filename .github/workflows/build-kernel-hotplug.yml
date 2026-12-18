@@ -5,7 +5,8 @@
 #   注意: tazpkg 外层 cpio 条目 = receipt/fs.cpio.lzma/md5sum/files.list(无 fs/ 目录);
 #   内层 cpio 条目带 fs/ 前缀(fs/boot/vmlinuz-...); 包内不带 config 文件
 # 构建环境: ubuntu:16.04 容器(gcc 5.4) — 3.16.55 的 compiler 头最高只认 gcc5
-# 注意: xenial 仍在 archive.ubuntu.com(ESM 未结束), old-releases 上没有
+# 注意: xenial 仍在 archive.ubuntu.com(ESM 未结束), old-releases 上没有;
+#   基础镜像无 python3, release id 解析用 grep+tr, 不用 python3
 # 不用 actions/checkout / upload-artifact / softprops(node20 需 glibc>=2.28,
 #   xenial 只有 2.23), 检出用 git clone, release 用 curl 直传 REST API
 name: Build kernel 3.16.55 with MEMORY_HOTPLUG
@@ -113,12 +114,13 @@ jobs:
             echo "== lzma magic scan in vmlinuz"
             grep -abo $'\x5d\x00\x00\x00' /tmp/dbg/fs/boot/vmlinuz-3.16.55-slitaz64 | head -5
           } > /tmp/debug-log.txt 2>&1
-          RELID=$(curl -fsS "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/kernel-hotplug-debug" | python3 -c "import json,sys;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+          RELID=$(curl -fsS "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/kernel-hotplug-debug" | grep -m1 -o '"id": *[0-9]*' | tr -cd '0-9')
           if [ -z "$RELID" ]; then
             curl -fsS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" -d '{"tag_name":"kernel-hotplug-debug","name":"kernel-hotplug-debug","body":"debug logs"}' "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" > /tmp/rel.json
-            RELID=$(python3 -c "import json;print(json.load(open('/tmp/rel.json'))['id'])")
+            RELID=$(grep -m1 -o '"id": *[0-9]*' /tmp/rel.json | tr -cd '0-9')
           fi
-          curl -fsS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/octet-stream" --data-binary "@/tmp/debug-log.txt" "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$RELID/assets?name=debug-$GITHUB_RUN_ID.txt"
+          echo "RELID=$RELID"
+          curl -sS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/octet-stream" --data-binary "@/tmp/debug-log.txt" -w "upload_http=%{http_code}\n" "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$RELID/assets?name=debug-$GITHUB_RUN_ID.txt"
           echo "debug uploaded: run $GITHUB_RUN_ID"
 
       - name: Create release and upload assets
@@ -126,7 +128,8 @@ jobs:
           TAG="kernel-hotplug-$(date +%Y%m%d-%H%M)"
           BODY="linux 3.16.55 + CONFIG_MEMORY_HOTPLUG=y for Hyper-V dynamic memory grow. Base config extracted from SliTaz stock vmlinuz-3.16.55-slitaz64 (IKCONFIG), single-line change, built with gcc 5.4 on xenial."
           curl -fsS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"body\":\"$BODY\"}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" > /root/rel.json
-          RELID=$(python3 -c "import json;print(json.load(open('/root/rel.json'))['id'])")
+          RELID=$(grep -m1 -o '"id": *[0-9]*' /root/rel.json | tr -cd '0-9')
+          echo "RELID=$RELID"
           for f in /root/vmlinuz-3.16.55-slitaz64-hotplug /root/modules-3.16.55-slitaz64-hotplug.tar.xz /root/config-3.16.55-slitaz64-hotplug; do
             curl -fsS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/octet-stream" --data-binary "@$f" "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$RELID/assets?name=$(basename $f)" > /dev/null
           done
