@@ -3,7 +3,7 @@
 # 架构: 宿主 runner(ubuntu-22.04, node20 action 可用) 负责检出/打包/发布,
 #   编译在 docker run ubuntu:16.04(gcc 5.4, 3.16.55 compiler 头只认 gcc5) 里做,
 #   用 -v 挂载工作目录, 产物落回宿主 — 避开 job container 的 glibc/token 限制
-#   seccomp=unconfined: 此前 apt 安装中途被异常截断(疑似老镜像 syscall 被新 seccomp 误杀)
+#   seccomp=unconfined: 规避老镜像 syscall 被新 seccomp 误杀(保险)
 # config 来源: packages/linux64-3.16.55.tazpkg 内的 vmlinuz(IKCONFIG 嵌入),
 #   用 python3 在宿主直接解 lzma 载荷 + gzip 解出(此前 extract-ikconfig 在 runner
 #   上产出 0 字节, 已弃用; 此 Python 逻辑已本地验证, 结果与目标机 /proc/config.gz
@@ -93,7 +93,8 @@ jobs:
           docker run --name kbuild --security-opt seccomp=unconfined -v "$PWD":/work -w /work ubuntu:16.04 bash -e -c '
             apt-get update -qq
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential bc flex bison
-            cp build.config .config
+            cp build.config linux-3.16.55/.config
+            cd linux-3.16.55
             make olddefconfig || yes "" | make oldconfig
             grep -q "^CONFIG_MEMORY_HOTPLUG=y$" .config || (echo "FATAL: MEMORY_HOTPLUG got disabled" && exit 1)
             grep "^CONFIG_LOCALVERSION=" .config
