@@ -6,6 +6,7 @@
 #   内层 cpio 条目带 fs/ 前缀(fs/boot/vmlinuz-...); 包内不带 config 文件
 # 构建环境: ubuntu:16.04 容器(gcc 5.4) — 3.16.55 的 compiler 头最高只认 gcc5
 # 注意: xenial 仍在 archive.ubuntu.com(ESM 未结束), old-releases 上没有
+# 注意: extract-ikconfig 的 lzma 分支需要 unlzma 命令(= lzma 包, xz-utils 不含)
 # 不用 actions/checkout / upload-artifact / softprops(node20 需 glibc>=2.28,
 #   xenial 只有 2.23), 检出用 git clone, release 用 curl 直传 REST API
 name: Build kernel 3.16.55 with MEMORY_HOTPLUG
@@ -29,7 +30,7 @@ jobs:
       - name: Install build deps
         run: |
           apt-get update -qq || (sed -i 's|archive.ubuntu.com|old-releases.ubuntu.com|g; s|security.ubuntu.com|old-releases.ubuntu.com|g' /etc/apt/sources.list && apt-get update -qq)
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential bc flex bison cpio xz-utils curl ca-certificates git
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential bc flex bison cpio xz-utils lzma bzip2 curl ca-certificates git
           gcc --version | head -1
 
       - name: Fetch repo files
@@ -52,15 +53,16 @@ jobs:
       - name: Extract vmlinuz and config from tazpkg
         run: |
           mkdir -p /tmp/pkg && cd /tmp/pkg
-          cpio -idm < /repo/packages/linux64-3.16.55.tazpkg
+          cpio -idm < /repo/packages/linux64-3.16.55.tazpkg || true
           ls -la /tmp/pkg
           cd /tmp
-          xz --format=lzma -dc /tmp/pkg/fs.cpio.lzma | cpio -idm
+          xz --format=lzma -dc /tmp/pkg/fs.cpio.lzma | cpio -idm || true
           ls -la /tmp/fs/boot
           VML=/tmp/fs/boot/vmlinuz-3.16.55-slitaz64
           test -s "$VML" || (echo "FATAL: vmlinuz not found in tazpkg" && exit 1)
           sh /root/linux-3.16.55/scripts/extract-ikconfig "$VML" > /tmp/stock.config
-          grep -q "^CONFIG_MEMORY_HOTPLUG is not set\|^# CONFIG_MEMORY_HOTPLUG is not set" /tmp/stock.config || grep "CONFIG_MEMORY_HOTPLUG" /tmp/stock.config
+          test -s /tmp/stock.config || (echo "FATAL: ikconfig extract failed" && exit 1)
+          grep "CONFIG_MEMORY_HOTPLUG" /tmp/stock.config
           grep "^CONFIG_LOCALVERSION=" /tmp/stock.config
 
       - name: Apply config and verify
