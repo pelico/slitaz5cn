@@ -1,0 +1,91 @@
+# 内核重编: linux 3.16.55 + CONFIG_MEMORY_HOTPLUG=y
+# 目的: 启用 Hyper-V 动态内存"扩容"方向(hot add), 回落(balloon)本就正常
+# config 来源: 仓库 packages/linux64-3.16.55.tazpkg 内 /boot/config-3.16.55-slitaz64
+#   (= 目标机 /proc/config.gz), 仅 sed 改 1 行
+# 构建环境: ubuntu:16.04 容器(gcc 5.4) — 3.16.55 的 compiler 头最高只认 gcc5,
+#   xenial 已 EOL, apt 源需改 old-releases.ubuntu.com
+# 注意: 不用 actions/checkout / upload-artifact / softprops(node20 需 glibc>=2.28,
+#   xenial 只有 2.23), 检出用 git clone, release 用 curl 直传 REST API
+name: Build kernel 3.16.55 with MEMORY_HOTPLUG
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-kernel-hotplug.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build vmlinuz + modules (gcc 5.4, xenial)
+    runs-on: ubuntu-22.04
+    container:
+      image: ubuntu:16.04
+    steps:
+      - name: Install build deps
+        run: |
+          sed -i 's/archive.ubuntu.com/old-releases.ubuntu.com/g; s/security.ubuntu.com/old-releases.ubuntu.com/g' /etc/apt/sources.list
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential bc flex bison cpio xz-utils curl ca-certificates git > /dev/null
+          gcc --version | head -1
+
+      - name: Fetch repo files
+        run: |
+          git clone --depth 1 "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /repo
+          ls -la /repo/packages/linux64-3.16.55.tazpkg
+
+      - name: Extract stock config from kernel tazpkg
+        run: |
+          mkdir -p /tmp/pkg && cd /tmp/pkg
+          cpio -idm < /repo/packages/linux64-3.16.55.tazpkg
+          cd /tmp/pkg/fs
+          xz --format=lzma -dc fs.cpio.lzma | cpio -idm
+          CFG=$(find /tmp/pkg/fs/boot -name "config-*" | head -1)
+          echo "stock config: $CFG"
+          grep "CONFIG_MEMORY_HOTPLUG" "$CFG"
+
+      - name: Download kernel source
+        run: |
+          cd /root
+          curl -fsSL -o linux-3.16.55.tar.xz "https://mirrors.edge.kernel.org/pub/linux/kernel/v3.x/linux-3.16.55.tar.xz"
+          tar -xf linux-3.16.55.tar.xz
+
+      - name: Apply config and verify
+        run: |
+          cd /root/linux-3.16.55
+          CFG=$(find /tmp/pkg/fs/boot -name "config-*" | head -1)
+          sed 's|# CONFIG_MEMORY_HOTPLUG is not set|CONFIG_MEMORY_HOTPLUG=y|' "$CFG" > .config
+          make olddefconfig || yes "" | make oldconfig
+          grep -q "^CONFIG_MEMORY_HOTPLUG=y$" .config || (echo "FATAL: MEMORY_HOTPLUG got disabled" && exit 1)
+          grep "^CONFIG_LOCALVERSION=" .config
+
+      - name: Build bzImage and modules
+        run: |
+          cd /root/linux-3.16.55
+          make -j$(nproc) bzImage modules
+
+      - name: Install and strip modules
+        run: |
+          cd /root/linux-3.16.55
+          make INSTALL_MOD_PATH=/root/modout modules_install
+          find /root/modout/lib/modules -name "*.ko" -exec strip --strip-unneeded {} \;
+
+      - name: Package artifacts
+        run: |
+          cp /root/linux-3.16.55/arch/x86/boot/bzImage /root/vmlinuz-3.16.55-slitaz64-hotplug
+          cp /root/linux-3.16.55/.config /root/config-3.16.55-slitaz64-hotplug
+          tar -I xz -cf /root/modules-3.16.55-slitaz64-hotplug.tar.xz -C /root/modout/lib/modules 3.16.55-slitaz64
+          ls -la /root/vmlinuz-3.16.55-slitaz64-hotplug /root/modules-3.16.55-slitaz64-hotplug.tar.xz /root/config-3.16.55-slitaz64-hotplug
+
+      - name: Create release and upload assets
+        run: |
+          TAG="kernel-hotplug-$(date +%Y%m%d-%H%M)"
+          BODY="linux 3.16.55 + CONFIG_MEMORY_HOTPLUG=y for Hyper-V dynamic memory grow. Base config from SliTaz 3.16.55-slitaz64, single-line change, built with gcc 5.4 on xenial."
+          curl -fsS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"body\":\"$BODY\"}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" > /root/rel.json
+          RELID=$(python3 -c "import json;print(json.load(open('/root/rel.json'))['id'])")
+          for f in /root/vmlinuz-3.16.55-slitaz64-hotplug /root/modules-3.16.55-slitaz64-hotplug.tar.xz /root/config-3.16.55-slitaz64-hotplug; do
+            curl -fsS -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/octet-stream" --data-binary "@$f" "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$RELID/assets?name=$(basename $f)" > /dev/null
+          done
+          echo "release $TAG id=$RELID uploaded OK"
